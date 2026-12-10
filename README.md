@@ -13,12 +13,8 @@
 1. **拉取本仓库到 NAS**（宿主机执行）：
    ```bash
    git clone https://github.com/winnk123/rsipo-alfworld-a800.git /mnt/tank/milkyway/rsipo_exp
-   mkdir -p /mnt/tank/milkyway/rsipo_exp/data/models
    ```
-2. **放好离线 Stage-1 SFT 权重**（由于容器内无法直连 HuggingFace，把提前下好的权重放到以下路径）：
-   ```text
-   /mnt/tank/milkyway/rsipo_exp/data/models/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld/
-   ```
+2. **关于初始权重（免手动拷贝）**：Stage-1 SFT 初始权重已镜像到公开 ModelScope 仓库 [`zcy12333/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld`](https://modelscope.cn/models/zcy12333/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld)，执行下面 **Step 3** 时脚本会自动拉到 `/mnt/tank/milkyway/rsipo_exp/data/models/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld/`（如宿主机已提前拷贝到该目录，脚本会自动跳过下载）。
 3. **确认 4 张 A800 空闲**：等现有任务跑完腾出卡再启训练（启动脚本内置显存检查，任意卡剩余显存 `< 68 GB` 会自动退出，不会撞掉别人的任务）。
 
 ---
@@ -59,7 +55,7 @@ bash /workspace/scripts/02_setup_nas_venv.sh
 脚本会完成：
 1. 在 `/workspace/data/venv` 创建独立虚拟环境（全部落在 NAS，不占系统盘）；
 2. 安装 `torch==2.6.0`（自带 `cu124` 运行时库，直接兼容宿主机 CUDA 13.2 驱动与 A800）、`vllm==0.8.5`、`transformers==4.51.3`、`ray==2.46.0`、预编译 `flash-attn==2.7.3`（免 `nvcc` 编译）、`alfworld==0.4.2` 与改好的 `RSIPO`；
-3. 自动通过 GitHub 下载 ALFWorld 游戏文件到 `/workspace/data/alfworld`；
+3. 自动通过 GitHub 下载 ALFWorld 游戏文件到 `/workspace/data/alfworld`，并从 ModelScope 自动拉取 `zcy12333/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld` 到 `/workspace/data/models/`；
 4. 运行自检并打印 `df -h /` 确认系统盘无新增占用。
 
 ---

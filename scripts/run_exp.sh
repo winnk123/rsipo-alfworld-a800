@@ -65,7 +65,10 @@ export ALFWORLD_DATA="${ALFWORLD_DATA:-$WORKSPACE/data/alfworld}"
 export HF_HOME="${HF_HOME:-$WORKSPACE/data/cache/hf}"
 export TORCH_HOME="${TORCH_HOME:-$WORKSPACE/data/cache/torch}"
 export TMPDIR="${TMPDIR:-$WORKSPACE/data/cache/tmp}"
-export RAY_TMPDIR="${RAY_TMPDIR:-$WORKSPACE/data/cache/ray}"
+# Keep Ray AF_UNIX socket path short (<107 bytes kernel limit) while storing data on NAS/data0 via symlink
+mkdir -p "$WORKSPACE/data/cache/ray" "$TMPDIR"
+ln -sfn "$WORKSPACE/data/cache/ray" /tmp/r
+export RAY_TMPDIR="/tmp/r"
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 export WANDB_MODE=offline
@@ -254,8 +257,12 @@ export RSIPO_ROLLOUT_TP=1
 export RSIPO_SKILL_COEF="0.0"
 
 if [[ "$BENCH" == "alfworld" ]]; then
-  export RSIPO_MAX_STEPS=50 RSIPO_HISTORY_LENGTH=5 RSIPO_TRAIN_TASKS=16 RSIPO_PPO_MINI_BATCH=256
-  export RSIPO_ANALYSIS_MAX_TOKENS=4096 RSIPO_FORMAT_PENALTY=0.2
+  export RSIPO_MAX_STEPS="${RSIPO_MAX_STEPS:-50}"
+  export RSIPO_HISTORY_LENGTH="${RSIPO_HISTORY_LENGTH:-5}"
+  export RSIPO_TRAIN_TASKS="${RSIPO_TRAIN_TASKS:-16}"
+  export RSIPO_PPO_MINI_BATCH="${RSIPO_PPO_MINI_BATCH:-256}"
+  export RSIPO_ANALYSIS_MAX_TOKENS="${RSIPO_ANALYSIS_MAX_TOKENS:-4096}"
+  export RSIPO_FORMAT_PENALTY="${RSIPO_FORMAT_PENALTY:-0.2}"
 else
   export RSIPO_MAX_STEPS=4 RSIPO_HISTORY_LENGTH=4 RSIPO_TRAIN_TASKS=128 RSIPO_PPO_MINI_BATCH=512
   export RSIPO_ANALYSIS_MAX_TOKENS=2048 RSIPO_ANALYSIS_REMINDER=1 RSIPO_FORMAT_PENALTY=0.0
@@ -281,6 +288,7 @@ bash "$RSIPO_CODE/scripts/rsipo/train.sh" \
   "trainer.save_freq=$SAVE_FREQ" \
   "${HW_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" \
+  "${@:2}" \
   2>&1 | tee -a "$LOG_FILE"
 RC=${PIPESTATUS[0]}
 set -e
@@ -316,9 +324,8 @@ if [[ "$RC" == "0" ]]; then
     step_name="$(basename "$ckpt")"
     out_hf="$RUN_DIR/exports_hf/$step_name"
     if [[ ! -f "$out_hf/config.json" ]]; then
-      python3 "$RSIPO_CODE/scripts/model_merger.py" \
+      python3 "$RSIPO_CODE/scripts/model_merger.py" merge \
         --backend fsdp \
-        --hf_model_path "$MODEL_PATH" \
         --local_dir "$ckpt/actor" \
         --target_dir "$out_hf" || true
     fi

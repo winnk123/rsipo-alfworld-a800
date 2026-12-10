@@ -41,8 +41,9 @@ exec docker run --rm $INTERACTIVE_FLAGS \
   -e TMPDIR=/workspace/data/cache/tmp \
   -e TEMP=/workspace/data/cache/tmp \
   -e PIP_CACHE_DIR=/workspace/data/cache/pip \
-  -e RAY_TMPDIR=/workspace/data/cache/ray \
+  -e RAY_TMPDIR=/tmp/r \
   -e HF_HOME=/workspace/data/cache/hf \
+  -e MODELSCOPE_CACHE=/workspace/data/cache/modelscope \
   -e TORCH_HOME=/workspace/data/cache/torch \
   -e ALFWORLD_DATA=/workspace/data/alfworld \
   -e HF_HUB_OFFLINE=1 \

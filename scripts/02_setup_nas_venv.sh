@@ -12,7 +12,9 @@ export TMPDIR="$CACHE_DIR/tmp"
 export PIP_CACHE_DIR="$CACHE_DIR/pip"
 export TORCH_HOME="$CACHE_DIR/torch"
 export HF_HOME="$CACHE_DIR/hf"
+export MODELSCOPE_CACHE="$CACHE_DIR/modelscope"
 export ALFWORLD_DATA="$WORKSPACE/data/alfworld"
+mkdir -p "$MODELSCOPE_CACHE" "$WORKSPACE/data/models"
 
 echo "=== Checking system disk & NAS free space ==="
 df -h / "$WORKSPACE"
@@ -32,15 +34,21 @@ pip install --upgrade pip wheel setuptools
 echo "=== Installing PyTorch 2.6.0 (cu124 bundled runtime, compatible with A800 sm_80 + CUDA 13.2 driver) ==="
 pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0
 
-echo "=== Installing vLLM 0.8.5 + Transformers 4.51.3 + Ray 2.46.0 (pinned fastapi to avoid backtracking) ==="
+echo "=== Installing vLLM 0.8.5 + Transformers 4.51.3 + Ray 2.46.0 + RSIPO core deps ==="
 pip install \
   vllm==0.8.5 \
   transformers==4.51.3 \
+  "huggingface_hub>=0.30.0,<1.0" \
+  tokenizers==0.21.4 \
   "ray[default]==2.46.0" \
   fastapi==0.115.12 \
   starlette==0.46.2 \
   pydantic==2.10.6 \
-  omegaconf hydra-core tensordict codetiming ninja packaging
+  "tensordict>=0.8.0,<=0.10.0,!=0.9.0" \
+  accelerate==1.6.0 datasets==3.6.0 dill peft==0.15.2 "pyarrow>=19.0.0" pybind11 pylatexenc torchdata wandb==0.19.11 \
+  protobuf==4.25.8 \
+  "opentelemetry-api==1.26.0" "opentelemetry-sdk==1.26.0" "opentelemetry-proto==1.26.0" "opentelemetry-exporter-otlp-proto-common==1.26.0" \
+  omegaconf hydra-core codetiming ninja packaging modelscope
 
 echo "=== Installing flash-attn 2.7.3 (prebuilt wheel, no nvcc required) ==="
 FA_WHL="flash_attn-2.7.3+cu12torch2.6cxx11abiFALSE-cp310-cp310-linux_x86_64.whl"
@@ -60,6 +68,12 @@ if [[ ! -d "$ALFWORLD_DATA/json_2.1.1" ]]; then
   echo "=== Downloading ALFWorld game assets to $ALFWORLD_DATA (via GitHub) ==="
   mkdir -p "$ALFWORLD_DATA"
   alfworld-download -f
+fi
+
+MODEL_DIR="$WORKSPACE/data/models/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld"
+if [[ ! -f "$MODEL_DIR/config.json" ]]; then
+  echo "=== Downloading Stage-1 SFT 3B checkpoint from ModelScope (zcy12333/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld) ==="
+  modelscope download --model zcy12333/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld --local_dir "$MODEL_DIR"
 fi
 
 echo "=== Running quick sanity check ==="
