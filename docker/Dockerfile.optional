@@ -1,0 +1,33 @@
+# OPTIONAL Dockerfile (linux/amd64) — ONLY build if the host system disk has >= 35 GiB free!
+# When system disk is tight (e.g. 8.9 GiB free), DO NOT build this image;
+# instead reuse the host's existing AMP image + scripts/02_setup_nas_venv.sh (0 GB system disk).
+ARG BASE_IMAGE=nvidia/cuda:12.4.1-devel-ubuntu22.04
+FROM --platform=linux/amd64 ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    VLLM_USE_V1=0 \
+    VLLM_ATTENTION_BACKEND=FLASH_ATTN \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    NCCL_IB_DISABLE=1 \
+    NCCL_CUMEM_ENABLE=0
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3.10 python3.10-venv python3-pip git curl ca-certificates build-essential tmux \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3.10 -m venv /opt/rsipo-venv
+ENV PATH="/opt/rsipo-venv/bin:${PATH}"
+
+RUN pip install --upgrade pip wheel setuptools && \
+    pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 \
+      --index-url https://download.pytorch.org/whl/cu124 && \
+    pip install vllm==0.8.5 transformers==4.51.3 "ray[default]==2.46.0" \
+      omegaconf hydra-core tensordict codetiming ninja packaging && \
+    pip install flash-attn==2.7.3 --no-build-isolation && \
+    pip install alfworld==0.4.2 textworld==1.6.2 gym==0.24.0 gymnasium==0.29.1 stable-baselines3==2.6.0
+
+WORKDIR /workspace
+CMD ["bash"]
