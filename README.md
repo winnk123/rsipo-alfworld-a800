@@ -1,9 +1,9 @@
-# 4 × A800 后训练执行文档（ALFWorld 3B 主对照）
+# 4 × A800 后训练执行文档（ALFWorld 3B 主对照 · Docker 版）
 
-本仓库针对 **4 × A800 (80GB PCIe, CUDA 13.2)** 实测环境配置，包含已打好补丁的 `RSIPO/` 代码（diff 见 `patches/rsipo_changes.patch`）与一键启动脚本，负责 **ALFWorld 3B 完整 4 组主对照实验**。
+本仓库针对 **4 × A800 (80GB PCIe, CUDA 13.2)** 实测环境配置，包含独立瘦身 `Dockerfile`、已打好补丁的 `RSIPO/` 代码（diff 见 `patches/rsipo_changes.patch`）与一键启动脚本，负责 **ALFWorld 3B 完整 4 组主对照实验**。
 
 **两个省心设计：**
-1. **不碰只剩 8.9 GiB 的系统盘**：不传、也不导入新 Docker 镜像，直接**复用宿主机现有的 AMP 镜像**起容器；独立的 Python 虚拟环境、代码、离线权重、缓存和训练日志全部落在 **`/mnt/tank/milkyway/rsipo_exp/`**（11 TiB NAS），系统盘几乎 0 新增占用。
+1. **独立瘦身 Docker 镜像（`< 1.2 GiB`）+ NAS 虚拟环境，绝不撑爆 8.9 GiB 系统盘**：通过 `docker/Dockerfile` 基于 `docker.1panel.live/library/ubuntu:22.04` 构建仅约 **1 GiB** 的独立运行镜像 `rsipo-thin:py310`；占空间的 PyTorch / vLLM / FlashAttention 虚拟环境、离线模型权重、缓存和训练日志全部落在 **`/mnt/tank/milkyway/rsipo_exp/`**（11 TiB NAS），与宿主机现有任务彻底隔离。
 2. **A800 只管训练、不管评测**：跑完脚本会自动导出纯 HF 权重和耗时统计，验证集评测全部拉回本地做。
 
 ---
@@ -15,50 +15,56 @@
    git clone https://github.com/winnk123/rsipo-alfworld-a800.git /mnt/tank/milkyway/rsipo_exp
    mkdir -p /mnt/tank/milkyway/rsipo_exp/data/models
    ```
-2. **放好离线 Stage-1 SFT 权重**（由于容器无法直连 HuggingFace，把提前下好的权重放到以下路径）：
+2. **放好离线 Stage-1 SFT 权重**（由于容器内无法直连 HuggingFace，把提前下好的权重放到以下路径）：
    ```text
-   /mnt/tank/milkyway/rsipo_exp/data/models/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld/   (~6.4 GB)
+   /mnt/tank/milkyway/rsipo_exp/data/models/RSIPO-SFT-Qwen2.5-3B-Instruct-ALFWorld/
    ```
-3. **查现有 AMP 镜像名并确认 4 卡空闲**：
-   * 宿主机跑 `docker images` 找到正在跑 PyTorch 的 AMP 镜像 `REPOSITORY:TAG`；
-   * 等 AMP 任务跑完腾出 4 张 A800 再启训练（启动脚本内置显存检查，任意卡剩余显存 `< 68 GB` 会自动退出，不会撞掉别人的任务）。
+3. **确认 4 张 A800 空闲**：等现有任务跑完腾出卡再启训练（启动脚本内置显存检查，任意卡剩余显存 `< 68 GB` 会自动退出，不会撞掉别人的任务）。
 
 ---
 
-## 二、三步启动命令（直接复制执行）
+## 二、四步启动命令（直接复制执行）
 
-### Step 1：复用现有 AMP 镜像进入容器（宿主机执行）
+### Step 1：在宿主机一键构建瘦身 Docker 镜像（约 1–2 分钟，仅占 ~1 GiB 系统盘）
 
 ```bash
 cd /mnt/tank/milkyway/rsipo_exp
+bash scripts/00_build_thin_image.sh
+```
 
-# 替换成 docker images 里现有的 AMP 镜像名
-export BASE_IMAGE="<现有AMP镜像:tag>"
+> 默认使用已实测可用的 `docker.1panel.live/library/ubuntu:22.04` 构建 `rsipo-thin:py310`（如需切换镜像源，可在命令前加 `BASE_IMAGE=docker.m.daocloud.io/library/ubuntu:22.04`）。构建完脚本会自动打印镜像体积与 `df -h /` 确认系统盘安全。
+
+---
+
+### Step 2：启动并进入训练容器（宿主机执行）
+
+```bash
+cd /mnt/tank/milkyway/rsipo_exp
 
 # 建议先开 tmux 防 SSH 断连
 tmux new -s rsipo_a800
 bash scripts/03_enter_container.sh
 ```
 
-> 脚本已自动配置 `--gpus all`、`--shm-size=64g`、`--ipc=host`、挂载 `/mnt/tank/milkyway/rsipo_exp -> /workspace`、关闭 HuggingFace 联网（`HF_HUB_OFFLINE=1`）、PCIe 通信参数（`NCCL_IB_DISABLE=1`），并把 `TMPDIR / PIP_CACHE_DIR / RAY_TMPDIR / TORCH_HOME` 全部重定向到 `/workspace/data/cache`。
+> 脚本默认使用刚建好的 `rsipo-thin:py310`，并自动配置好 `--gpus all`、`--shm-size=64g`、`--ipc=host`、挂载 `/mnt/tank/milkyway/rsipo_exp -> /workspace`、关闭 HuggingFace 联网（`HF_HUB_OFFLINE=1`）、PCIe 通信参数（`NCCL_IB_DISABLE=1`），以及把 `TMPDIR / PIP_CACHE_DIR / RAY_TMPDIR / TORCH_HOME` 全部重定向到 `/workspace/data/cache`。
 
 ---
 
-### Step 2：一次性把独立 Python 环境装到 NAS（容器内执行，约 10 分钟）
+### Step 3：一次性把 Python 依赖装到 NAS 虚拟环境（容器内执行，约 8–10 分钟）
 
 ```bash
 bash /workspace/scripts/02_setup_nas_venv.sh
 ```
 
 脚本会完成：
-1. 在 `/workspace/data/venv` 创建独立虚拟环境（走容器内 PyPI，不改 AMP 原环境，不占系统盘）；
-2. 安装 `torch==2.6.0+cu124`、`vllm==0.8.5`、`transformers==4.51.3`、`ray==2.46.0`、`flash-attn==2.7.3`、`alfworld==0.4.2` 与改好的 `RSIPO`；
-3. 自动下载 ALFWorld 游戏文件到 `/workspace/data/alfworld`；
-4. 运行 5 秒自检并打印 `df -h /` 确认系统盘无新增占用。
+1. 在 `/workspace/data/venv` 创建独立虚拟环境（全部落在 NAS，不占系统盘）；
+2. 安装 `torch==2.6.0`（自带 `cu124` 运行时库，直接兼容宿主机 CUDA 13.2 驱动与 A800）、`vllm==0.8.5`、`transformers==4.51.3`、`ray==2.46.0`、预编译 `flash-attn==2.7.3`（免 `nvcc` 编译）、`alfworld==0.4.2` 与改好的 `RSIPO`；
+3. 自动通过 GitHub 下载 ALFWorld 游戏文件到 `/workspace/data/alfworld`；
+4. 运行自检并打印 `df -h /` 确认系统盘无新增占用。
 
 ---
 
-### Step 3：启动 ALFWorld 完整 4 组主对照队列（容器内执行）
+### Step 4：启动 ALFWorld 完整 4 组主对照队列（容器内执行）
 
 ```bash
 bash /workspace/scripts/run_queue.sh \
@@ -101,7 +107,7 @@ bash /workspace/scripts/run_queue.sh \
 tail -f /mnt/tank/milkyway/rsipo_exp/logs/alf_pure_grpo/train.log \
   | grep --line-buffered -E "Training Progress:|episode/success_rate|actor/entropy_loss"
 
-# 2. 确认系统盘安全（应维持在 ~8-9 GiB 不下降）
+# 2. 确认系统盘安全（建完瘦身镜像后应稳定剩余 ~7.5 GiB 不下降）
 df -h /
 
 # 3. 看 4 张 A800 显存与利用率

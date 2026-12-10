@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Launch container on the 4xA800 host reusing the EXISTING AMP image (0 GB system disk used!).
+# Launch the 4xA800 training container using the lightweight standalone image (default: rsipo-thin:py310).
 # Usage:
-#   BASE_IMAGE="<existing_amp_image:tag>" bash scripts/03_enter_container.sh
+#   bash scripts/03_enter_container.sh
 # Or run a command directly inside the container:
-#   BASE_IMAGE="<existing_amp_image:tag>" bash scripts/03_enter_container.sh bash /workspace/scripts/run_queue.sh alf_pure_grpo
+#   bash scripts/03_enter_container.sh bash /workspace/scripts/run_queue.sh alf_pure_grpo alf_early_stop_60 alf_seed alf_rsipo
+# You can also override BASE_IMAGE to use any other image on the host:
+#   BASE_IMAGE="<other_image:tag>" bash scripts/03_enter_container.sh
 set -euo pipefail
 
-HOST_ROOT="${HOST_ROOT:-/mnt/tank/milkyway/rsipo_exp}"
-BASE_IMAGE="${BASE_IMAGE:?Please set BASE_IMAGE to an existing image on this host (check with: docker images)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HOST_ROOT="${HOST_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+BASE_IMAGE="${BASE_IMAGE:-rsipo-thin:py310}"
 CONTAINER_NAME="${CONTAINER_NAME:-rsipo_a800_train}"
+
+if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+  echo "ERROR: Docker image '$BASE_IMAGE' not found locally." >&2
+  echo "Build the lightweight ~1 GiB image first: bash scripts/00_build_thin_image.sh" >&2
+  exit 1
+fi
 
 mkdir -p "$HOST_ROOT/data/cache/tmp" "$HOST_ROOT/data/cache/pip" "$HOST_ROOT/data/cache/ray" \
          "$HOST_ROOT/data/cache/hf" "$HOST_ROOT/data/cache/torch" "$HOST_ROOT/logs"
@@ -27,6 +36,8 @@ exec docker run --rm $INTERACTIVE_FLAGS \
   --ulimit stack=67108864 \
   -v "$HOST_ROOT:/workspace" \
   -w /workspace \
+  -e NVIDIA_VISIBLE_DEVICES=all \
+  -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
   -e TMPDIR=/workspace/data/cache/tmp \
   -e TEMP=/workspace/data/cache/tmp \
   -e PIP_CACHE_DIR=/workspace/data/cache/pip \
