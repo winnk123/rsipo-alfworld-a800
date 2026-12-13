@@ -78,7 +78,7 @@ export NCCL_CUMEM_ENABLE=0
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
 export CONDA_ENV=""
 
-# Hardware profile: default = 4xA800 80GB PCIe; set H200_MODE=1 for H200 141GB NVLink
+# Hardware profile: default = 4xA800 80GB PCIe (3B stays in VRAM); LOW_VRAM_MODE=1 for 24GB smoke test; H200_MODE=1 for H200 NVLink
 if [[ "${H200_MODE:-0}" == "1" ]]; then
   unset NCCL_IB_DISABLE
   export RSIPO_GPU_MEM_UTIL="${RSIPO_GPU_MEM_UTIL:-0.60}"
@@ -91,11 +91,24 @@ if [[ "${H200_MODE:-0}" == "1" ]]; then
     "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16"
     "actor_rollout_ref.rollout.max_num_seqs=64"
   )
+elif [[ "${LOW_VRAM_MODE:-0}" == "1" ]]; then
+  export NCCL_IB_DISABLE=1
+  export RSIPO_GPU_MEM_UTIL="${RSIPO_GPU_MEM_UTIL:-0.40}"
+  HW_TAG="LOW_VRAM"
+  HW_ARGS=()
 else
+  # 4xA800 80GB PCIe: keep 3B FSDP weights & Adam in VRAM (~55-60 GB peak incl. vLLM), avoid PCIe offload & bs=1 bottleneck
   export NCCL_IB_DISABLE=1
   export RSIPO_GPU_MEM_UTIL="${RSIPO_GPU_MEM_UTIL:-0.45}"
   HW_TAG="A800"
-  HW_ARGS=()
+  HW_ARGS=(
+    "actor_rollout_ref.actor.fsdp_config.param_offload=False"
+    "actor_rollout_ref.actor.fsdp_config.optimizer_offload=False"
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${A800_PPO_MBS:-4}"
+    "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${A800_LP_MBS:-16}"
+    "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=${A800_LP_MBS:-16}"
+    "actor_rollout_ref.rollout.max_num_seqs=${A800_MAX_NUM_SEQS:-64}"
+  )
 fi
 
 SEED="${SEED:-0}"
