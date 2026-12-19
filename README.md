@@ -127,3 +127,44 @@ nvidia-smi
 ```
 
 > 确认 `exports_hf/` 导出无误后，`run/checkpoints/` 下占空间的 FSDP 优化器分片目录可直接删除，每条实验最终仅占约 `30–35 GB`。
+
+### 一键打包并上传到私有 ModelScope 仓库（跳过 784 GiB `.pt` 分片）
+
+目标私有仓库：**`zcy12333/CoDe-OPD-StageA-SearchQA-A800`**（脚本：`scripts/upload_a800_modelscope.py`）。
+
+- **自动排除**：全部 `.pt / .pth / .ckpt / .optim` 优化器与 FSDP 分片文件。
+- **默认模式（`--mode recommended`，总计约 50–55 GiB）**：
+  1. `logs_and_configs.tar.{zst|gz}`：全部 `train.log`、`train.rc`、`compute_budget.json`、配置与历史记录；
+  2. `trajectories_jsonl.tar.{zst|gz}`：全部 `.jsonl` 轨迹（从 ~18.8 GiB 压缩至 ~3–4 GiB）；
+  3. 精选关键节点 `exports_hf/` 权重：`alf_pure_grpo`（Step `60, 150, 180`）、`alf_early_stop_60`（Step `60, 150, 175`）、`alf_seed`（Step `150`）、`alf_rsipo`（Step `150`）；
+  4. `MANIFEST.json` 与 `README.md`。
+- **其他模式**：`--mode minimal`（仅保留 `alf_pure_grpo` 与 `alf_early_stop_60` 的 Step `60, 150` + 压缩日志轨迹，约 30 GiB）；`--mode logs_only`（纯日志、配置与压缩轨迹，不传权重，约 3–4 GiB）。
+
+```bash
+# 1. 拉取最新脚本（宿主机执行）
+cd /mnt/tank/milkyway/rsipo_exp
+git pull
+
+# 2. 先跑 dry-run 核对 [KEEP] / [SKIP] 清单与总大小（不打包、不上传）
+/mnt/tank/milkyway/rsipo_exp/data/venv/bin/python scripts/upload_a800_modelscope.py \
+  --logs-dir /mnt/tank/milkyway/rsipo_exp/logs \
+  --mode recommended \
+  --dry-run
+
+# 3. 确认无误后在 tmux 中设置 Token 并正式上传（不占系统盘 /）
+tmux new -s ms_upload
+export MODELSCOPE_API_TOKEN="<填入_ModelScope_Token>"
+
+/mnt/tank/milkyway/rsipo_exp/data/venv/bin/python scripts/upload_a800_modelscope.py \
+  --logs-dir /mnt/tank/milkyway/rsipo_exp/logs \
+  --stage-dir /mnt/tank/milkyway/rsipo_exp/ms_upload_staging \
+  --repo-id zcy12333/CoDe-OPD-StageA-SearchQA-A800 \
+  --mode recommended \
+  --threads 16 \
+  --unset-proxy
+```
+
+* 若宿主机不用 NAS venv，也可直接用系统 `python3`（先 `pip install -U modelscope`）。
+* 若某个需要保留的目录在 `--dry-run` 中被标为 `[SKIP]`，追加 `--include-ckpt-dir <相对路径>` 强制加入。
+* 若上传中途断网，重跑同一命令并加上 `--skip-pack` 即可跳过重新压缩、直接续传。
+* 上传完成后核对 `https://modelscope.cn/models/zcy12333/CoDe-OPD-StageA-SearchQA-A800/files`，确认完整后可删除临时打包目录 `/mnt/tank/milkyway/rsipo_exp/ms_upload_staging`。
