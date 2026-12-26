@@ -1,37 +1,56 @@
-# 4 × A800 后训练执行文档（WebShop 3B Cov-OPSD + ALFWorld 3B · Docker 版）
+# 4 × A800 后训练执行文档（WebShop 3B Cov-OPSD · Docker 版）
 
-## 〇、WebShop 3B Cov-OPSD（Distill the Difference）一键运行（新增）
+## 一、实验动机与实验设计
 
-本仓库现已集成完整且通过 `69/69` CUDA+`flash_attn` 单元测试与真机冒烟验证的 **`CoDe-OPD/`** 代码库（含 `skillsd_base`、`pure_opsd`、`pure_grpo`、`cov_opsd_fixed`、`cov_opsd_adaptive`、`cov_opsd_partial`、`decision_mask_only`），完全复用已有 `rsipo-thin:py310` 容器与 `/workspace/data/venv`，**不占系统盘（0 GB on `/`），不破坏原有 `RSIPO/` ALFWorld 环境**。
+### 1. 实验动机
+在多轮交互 Agent 中，标准 `GRPO + OPSD` 的特权自教师会在动作决策分叉位（每条轨迹 1–5 个 token）持续施加同向的跨状态公共偏置，导致模型后期出现**动作固化**（推理文本正确、内部表征保留环境信息，但输出动作锁死、不随环境反馈切换）。
 
-### 第 1 步：在容器内一次性补装 WebShop 依赖、OpenJDK 11（装在 NAS）与 1000 商品索引
-```bash
-bash /workspace/scripts/04_setup_webshop_a800.sh
-```
-> 自动在 `/workspace/data/jdk11` 解压便携版 OpenJDK 11，向现有 NAS venv 仅增量安装 `pyserini / spacy / bs4`（不重装 `torch/vllm/flash-attn`），从 ModelScope 拉取 `Qwen/Qwen2.5-3B-Instruct` 到 `/workspace/data/models/Qwen2.5-3B-Instruct`，构建 WebShop Lucene 索引到 `/workspace/data/webshop`，并跑完 `tests/test_cov_opsd.py` 自检。
+我们提出 **Cov-OPSD（Distill the Difference）**：保持 99.7% 非决策推理 token 的原版蒸馏不变，仅在动作决策位引入温度校准（$\tau=2.5$）与跨样本组内去均值，把“跨状态公共动作偏置”剥离出去，只蒸馏环境变化引起的相对决策差异，由 GRPO 真实环境奖励负责校准绝对动作偏好。
 
-### 第 2 步：启动 4 × A800（80GB PCIe）WebShop 3B 训练
-```bash
-# 先用 DRY_RUN=1 核对所有配置（无需 GPU）
-DRY_RUN=1 bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+### 2. 实验设计（严格单变量 3 组对照）
+- **基座模型**：`Qwen/Qwen2.5-3B-Instruct`（无额外 SFT，官方同起点）
+- **环境与数据**：WebShop（1000 商品标准小集，`max_steps=15`）+ 固定按类目匹配的 Skill 技能库 + 每步实时同步权重的在线自教师
+- **训练规模**：4 × A800 (80GB)，每组 **`60` 步**（每 `10` 步在固定 128 题验证集测一次真实成功率，第 `30 / 60` 步自动保存 checkpoint 并导出 HF 权重），3 组串行总耗时约 **2.5–3 小时**
+- **3 组对照（唯一变量为动作决策位的 OPSD 损失）**：
 
-# 方案 A（默认，约 2.5–3 小时）：60 步快速预实验，对比 Vanilla OPSD vs Cov-OPSD Fixed vs Cov-OPSD Adaptive
-bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
-
-# 方案 B（加入最强简单消融 Decision-Mask-Only，约 3.5–4 小时）
-ARMS="skillsd_base decision_mask_only cov_opsd_fixed cov_opsd_adaptive" \
-  bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
-
-# 方案 C（150 步完整 5 臂 + 500 题 × 4 passes 最终评测，约 12–16 小时）
-STEPS=150 SKIP_EVAL=0 \
-  ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-  bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
-```
-> 脚本内置 4 × A800 `>= 68 GiB` 显存防撞检查、关闭 CPU offload（`GPUS=4, TP=2, MICRO_BS=4, MAX_MODEL_LEN=4608`）、`PYTHONPATH=/workspace/CoDe-OPD` 隔离、断点续训（已跑完的臂自动跳过）及自动导出 HF 权重到 `/workspace/logs/webshop_cov_opsd_3b_s0/hf_exports/`。
+| 序号 | 实验组名 | 动作决策位处理方式 | 对照目的 |
+|---|---|---|---|
+| 1 | **`skillsd_base`** | 原版 `GRPO + OPSD`（标量 `k3`） | 复现标准联合训练基线 |
+| 2 | **`cov_opsd_fixed`** | 决策位 `Top-64` + $\tau=2.5$ + 组内去均值（$\alpha = 0$） | 验证彻底去除跨状态公共偏置的效果 |
+| 3 | **`cov_opsd_adaptive`** | 决策位 `Top-64` + $\tau=2.5$ + 组内去均值 + RL Logit 余弦门控 $\alpha_k$ | 验证自适应保留与 RL 同向公共项的效果 |
 
 ---
 
-## 原 ALFWorld 3B 主对照执行文档
+## 二、执行步骤（直接按顺序复制运行）
+
+> 复用已有 `rsipo-thin:py310` 容器与 NAS 虚拟环境，系统盘 `/` 占用 **0 GB**，不影响原有 `RSIPO/` 目录。
+
+### Step 1：拉取代码并进入容器（宿主机执行）
+```bash
+cd /mnt/tank/milkyway/rsipo_exp
+git pull origin main
+tmux new -s webshop_cov_opsd
+bash scripts/03_enter_container.sh
+```
+
+### Step 2：一次性安装 WebShop 依赖、OpenJDK 11 与索引（容器内执行，约 3–5 分钟）
+```bash
+bash /workspace/scripts/04_setup_webshop_a800.sh
+```
+
+### Step 3：启动 3 组对照训练（容器内执行，约 2.5–3 小时）
+```bash
+bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+```
+
+### 产出路径
+训练日志、每 10 步验证集成功率曲线与导出的 HF 权重均保存在：
+- `/workspace/logs/webshop_cov_opsd_3b_s0/{skillsd_base,cov_opsd_fixed,cov_opsd_adaptive}/`
+- `/workspace/logs/webshop_cov_opsd_3b_s0/hf_exports/`
+
+---
+
+## 附录：原 ALFWorld 3B 主对照执行文档
 
 本仓库针对 **4 × A800 (80GB PCIe, CUDA 13.2)** 实测环境配置，包含独立瘦身 `Dockerfile`、已打好补丁的 `RSIPO/` 代码（diff 见 `patches/rsipo_changes.patch`）与一键启动脚本，负责 **ALFWorld 3B 完整 4 组主对照实验**。
 
