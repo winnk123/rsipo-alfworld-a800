@@ -29,10 +29,12 @@
 ```bash
 cd /mnt/tank/milkyway/rsipo_exp
 git pull origin main
+git log -1 --oneline   # 确认已拉取到最新 WebShop Cov-OPSD 脚本版本
 
 # 若本机尚未构建过 rsipo-thin:py310 镜像，先执行一次：
 # bash scripts/00_build_thin_image.sh
 
+# 务必在 tmux 会话内启动，防止 SSH 断开中断训练
 tmux new -s webshop_cov_opsd
 bash scripts/03_enter_container.sh
 ```
@@ -44,20 +46,23 @@ bash scripts/03_enter_container.sh
 
 bash /workspace/scripts/04_setup_webshop_a800.sh
 ```
-脚本会自动完成：在 NAS 解压便携版 OpenJDK 11、向现有 venv 增量安装 `pyserini / spacy / bs4`、从 ModelScope 拉取 `Qwen/Qwen2.5-3B-Instruct`、构建 1000 商品 WebShop Lucene 索引并运行 `tests/test_cov_opsd.py` 自检。
+脚本会自动完成：在 NAS 解压便携版 OpenJDK 11（自动配置 `JAVA_HOME / LD_LIBRARY_PATH / JVM_PATH`）、锁死现有核心包版本并增量安装 WebShop 依赖（跳过 `nmslib` 源码编译）、从 ModelScope 拉取 `Qwen/Qwen2.5-3B-Instruct`、构建 1000 商品 WebShop Lucene 索引并运行 `tests/test_cov_opsd.py` 自检。
 
 ### Step 3：设置 ModelScope Token 并启动 3 组对照训练（容器内执行，约 8–10 小时）
 ```bash
 export MODELSCOPE_API_TOKEN="<填入_ModelScope_Token>"
 bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
 ```
-> 启动脚本内置 4 卡显存防撞检查（任意卡剩余 `< 68 GiB` 自动退出，不会撞掉宿主机其他任务）以及断点跳过机制（已跑完的实验组自动跳过）。
+脚本已内置全链路防中断保护：
+- **显存防撞与防 OOM**：启动前强制检查 4 卡剩余显存均 `>= 68 GiB`；采用 4×A800 实测安全配置（`GPU_MEM_UTIL=0.45`、`MICRO_BS=2`、`TP=2`，单卡峰值 ~58 GB / 80 GB）；
+- **内存与进程防卡死**：每次训练与评测前自动 `ray stop --force` 清理残留进程；评测阶段关闭多余 train Worker 并限制单 Worker JVM 堆上限（`-Xmx256m`）；
+- **断点续跑与逐组上传**：已完成的训练/评测自动跳过，若某组中途异常断开会先自动归档残缺目录再干净重启；**每跑完一组即自动导出 HF 权重并增量上传至 ModelScope**，单组异常不会阻断剩余组。
 
 ---
 
 ## 三、产出与自动上传
 
-训练完成后脚本会自动完成归档与上传：
+每完成一组实验，脚本都会自动归档并增量上传：
 1. **本地 NAS 产出路径**：
    - 全部日志与每 10 步验证集指标：`/workspace/logs/webshop_cov_opsd_3b_s0/{skillsd_base,cov_opsd_fixed,cov_opsd_adaptive}/`
    - 自动合并的纯 HF 权重：`/workspace/logs/webshop_cov_opsd_3b_s0/hf_exports/webshop_cov_opsd_3b_<arm>_step{60,150}/`
