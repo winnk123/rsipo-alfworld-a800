@@ -38,15 +38,16 @@ bash scripts/03_enter_container.sh
 bash /workspace/scripts/04_setup_webshop_a800.sh
 ```
 
-### Step 3：启动 3 组对照训练（容器内执行，约 2.5–3 小时）
+### Step 3：设置 ModelScope Token 并启动 3 组对照训练（容器内执行，约 2.5–3 小时）
 ```bash
+export MODELSCOPE_API_TOKEN="<填入_ModelScope_Token>"
 bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
 ```
 
-### 产出路径
-训练日志、每 10 步验证集成功率曲线与导出的 HF 权重均保存在：
-- `/workspace/logs/webshop_cov_opsd_3b_s0/{skillsd_base,cov_opsd_fixed,cov_opsd_adaptive}/`
-- `/workspace/logs/webshop_cov_opsd_3b_s0/hf_exports/`
+### 自动归档与上传
+训练结束后脚本会自动完成两件事（目标私有仓库已默认设为 **`zcy12333/CoDe-OPD-StageA-SearchQA-A800`**）：
+1. 本地保存：`/workspace/logs/webshop_cov_opsd_3b_s0/`（含全部日志、每 10 步验证集指标与 `hf_exports/webshop_cov_opsd_3b_<arm>_step{30,60}/` 纯 HF 权重）；
+2. 自动上传到 ModelScope **`zcy12333/CoDe-OPD-StageA-SearchQA-A800`**：上传 `webshop_cov_opsd_3b_s0_logs_bundle.tar.gz` 及全部 `webshop_cov_opsd_3b_<arm>_step{30,60}` HF 权重目录（自动跳过 `.pt` 优化器分片，且命名前缀独立，不会覆盖仓库内已有文件）。
 
 ---
 

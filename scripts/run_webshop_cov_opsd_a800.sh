@@ -65,6 +65,8 @@ SKIP_VERIFY="${SKIP_VERIFY:-0}"
 RESUME_SKIP_DONE="${RESUME_SKIP_DONE:-1}"
 EXPORT_HF="${EXPORT_HF:-1}"
 EXPORT_STEPS="${EXPORT_STEPS:-30 60 150}"
+MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/CoDe-OPD-StageA-SearchQA-A800}"
+BUNDLE_NAME="${BUNDLE_NAME:-webshop_cov_opsd_3b_s${SEED}_logs_bundle.tar.gz}"
 
 # --- NAS Runtime Paths & PCIe A800 Env ---
 export WEBSHOP_DATA="${WEBSHOP_DATA:-$WORKSPACE/data/webshop}"
@@ -149,6 +151,7 @@ echo "  STEPS        : $STEPS (SAVE_FREQ=$SAVE_FREQ, TEST_FREQ=$TEST_FREQ)"
 echo "  HARDWARE     : GPUS=$GPUS TP=$TP MICRO_BS=$MICRO_BS LOGPROB_MBS=$LOGPROB_MICRO_BS MEM=$GPU_MEM_UTIL MAX_LEN=$MAX_MODEL_LEN (no CPU offload)"
 echo "  SKIP_EVAL    : $SKIP_EVAL"
 echo "  OUT_ROOT     : $OUT_ROOT"
+echo "  MS_REPO      : $MODELSCOPE_REPO (auto-upload when MODELSCOPE_API_TOKEN is set)"
 echo "  DRY_RUN      : $DRY_RUN"
 echo "================================================================"
 
@@ -248,17 +251,46 @@ for arm in $ARMS; do
   if [[ "$DRY_RUN" != "1" && "$EXPORT_HF" == "1" ]]; then
     for s in $EXPORT_STEPS; do
       CKPT_S="$ARM_OUT/checkpoints/global_step_${s}"
-      HF_OUT="$OUT_ROOT/hf_exports/${arm}_step${s}"
+      HF_OUT="$OUT_ROOT/hf_exports/webshop_cov_opsd_3b_${arm}_step${s}"
       if [[ -d "$CKPT_S" && ! -f "$HF_OUT/config.json" ]]; then
         echo "[EXPORT HF] $CKPT_S -> $HF_OUT"
-        python3 -m verl.model_merger merge \
-          --backend fsdp \
-          --local_dir "$CKPT_S/actor" \
-          --target_dir "$HF_OUT" || echo "[WARN] HF export failed for $CKPT_S"
+        python3 "$CODE_OPD_DIR/scripts/export_hf_and_upload.py" merge \
+          --actor-dir "$CKPT_S/actor" \
+          --out-dir "$HF_OUT" || echo "[WARN] HF export failed for $CKPT_S"
       fi
     done
   fi
 done
+
+if [[ "$DRY_RUN" != "1" ]]; then
+  BUNDLE_PATH="$OUT_ROOT/$BUNDLE_NAME"
+  echo ""
+  echo "[BUNDLE] Packing logs, metrics, configs, and evaluation files (excluding FSDP shards) -> $BUNDLE_PATH"
+  tar -czf "$BUNDLE_PATH" \
+    --exclude="*/checkpoints/*" \
+    --exclude="*/hf_exports/*" \
+    --exclude="*.pt" \
+    --exclude="*.pth" \
+    --exclude="*.ckpt" \
+    --exclude="*.optim" \
+    --exclude="*.safetensors" \
+    --exclude="*.bin" \
+    --exclude="$BUNDLE_NAME" \
+    -C "$OUT_ROOT" .
+
+  if [[ -n "${MODELSCOPE_API_TOKEN:-}" ]]; then
+    echo "[UPLOAD] Uploading bundle + HF checkpoints to ModelScope: $MODELSCOPE_REPO"
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+      python3 "$CODE_OPD_DIR/scripts/export_hf_and_upload.py" upload \
+      --repo-id "$MODELSCOPE_REPO" \
+      --bundle "$BUNDLE_PATH" \
+      --hf-root "$OUT_ROOT/hf_exports"
+  else
+    echo "[UPLOAD] Skipped (MODELSCOPE_API_TOKEN not set). To upload later:"
+    echo "  export MODELSCOPE_API_TOKEN=\"<your_token>\""
+    echo "  python3 $CODE_OPD_DIR/scripts/export_hf_and_upload.py upload --repo-id $MODELSCOPE_REPO --bundle $BUNDLE_PATH --hf-root $OUT_ROOT/hf_exports"
+  fi
+fi
 
 echo ""
 echo "=== [DONE] All requested arms finished ($(date '+%F %T')): $ARMS ==="
