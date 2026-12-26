@@ -88,26 +88,62 @@ fi
 if [[ -x "$JDK_DIR/bin/java" ]]; then
   export JAVA_HOME="$JDK_DIR"
   export PATH="$JDK_DIR/bin:$PATH"
+  if [[ -d "$JDK_DIR/lib/server" ]]; then
+    export LD_LIBRARY_PATH="$JDK_DIR/lib/server:${LD_LIBRARY_PATH:-}"
+  fi
+  if [[ -f "$JDK_DIR/lib/server/libjvm.so" ]]; then
+    export JVM_PATH="$JDK_DIR/lib/server/libjvm.so"
+  fi
 fi
 java -version
 
-echo "=== [2/6] Installing lightweight WebShop Python packages (preserving torch/vllm/transformers/flash-attn/RSIPO) ==="
+echo "=== [2/6] Installing lightweight WebShop Python packages (locking existing torch/vllm/transformers/flash-attn/RSIPO) ==="
 # Do NOT run `pip install -e CoDe-OPD` so existing editable RSIPO/verl stays intact;
 # CoDe-OPD is cleanly prioritized via PYTHONPATH in run_webshop_cov_opsd_a800.sh.
-pip install --no-upgrade-strategy only-if-needed \
+# Generate a constraints file from already-installed core packages so pip cannot overwrite them.
+CONSTRAINT_FILE="$CACHE_DIR/tmp/webshop_core_constraints.txt"
+python - << 'PYEOF' > "$CONSTRAINT_FILE"
+import importlib.metadata as m
+lock_pkgs = (
+    "torch", "torchvision", "torchaudio", "vllm", "transformers", "tokenizers",
+    "huggingface-hub", "ray", "numpy", "pydantic", "protobuf", "flash-attn",
+    "tensordict", "accelerate", "peft", "datasets", "fastapi", "starlette", "gym",
+)
+for pkg in lock_pkgs:
+    try:
+        print(f"{pkg}=={m.version(pkg)}")
+    except m.PackageNotFoundError:
+        pass
+PYEOF
+echo "Locked core venv constraints:"
+cat "$CONSTRAINT_FILE"
+
+pip install --upgrade-strategy only-if-needed -c "$CONSTRAINT_FILE" \
   beautifulsoup4==4.11.1 \
   cleantext==1.1.4 \
   Flask==3.1.3 \
-  Werkzeug==3.1.3 \
-  pyserini==0.17.0 \
+  Werkzeug==3.1.6 \
   rank_bm25==0.2.2 \
   rich==13.9.4 \
   "spacy>=3.7.0,<3.9.0" \
   thefuzz==0.19.0 \
+  RapidFuzz \
+  Cython \
+  pyjnius \
+  faiss-cpu \
+  lightgbm \
+  onnxruntime \
+  scipy \
+  tqdm \
+  sentencepiece \
   PyYAML \
   pandas \
   scikit-learn \
   pytest
+
+# Install pyserini==0.17.0 with --no-deps to skip its legacy nmslib>=2.1.1 C++ source build
+# (all actual runtime deps are installed above; matches the verified 4090D venv).
+pip install --no-deps pyserini==0.17.0
 
 if ! python -c "import spacy; spacy.load('en_core_web_sm')" >/dev/null 2>&1; then
   SPACY_WHL="${SPACY_WHL:-https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl}"
@@ -116,7 +152,8 @@ fi
 
 echo "=== [3/6] Downloading $MODEL_ID to $MODEL_DIR (via ModelScope) ==="
 if [[ "$SKIP_MODEL_DOWNLOAD" != "1" && ! -f "$MODEL_DIR/config.json" ]]; then
-  modelscope download --model "$MODEL_ID" --local_dir "$MODEL_DIR"
+  env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+    modelscope download --model "$MODEL_ID" --local_dir "$MODEL_DIR"
 else
   echo "Model already present (or SKIP_MODEL_DOWNLOAD=1): $MODEL_DIR"
 fi

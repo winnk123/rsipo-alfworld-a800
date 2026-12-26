@@ -2,16 +2,9 @@
 # Turnkey 4xA800 (80GB PCIe) WebShop 3B Launcher for CoDe-OPD / Cov-OPSD ("Distill the Difference").
 # Runs INSIDE the A800 container (/workspace -> /mnt/tank/milkyway/rsipo_exp).
 #
-# Default fast 3B WebShop pilot (~2.5-3h total for 3 arms on 4xA800):
-#   ARMS="skillsd_base cov_opsd_fixed cov_opsd_adaptive"  STEPS=60  SKIP_EVAL=1
-#
-# Full 150-step 5-arm comparison with 500-goal x 4-pass final eval (~12-16h):
-#   STEPS=150 SKIP_EVAL=0 ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-#     bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
-#
-# Include strongest simple ablation (Decision-Mask-Only: <think> OPSD only, decision OPSD = 0):
-#   ARMS="skillsd_base decision_mask_only cov_opsd_fixed cov_opsd_adaptive" \
-#     bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+# Default 3-arm controlled suite (150 steps each + 500-goal x 4-pass final eval + HF export + ModelScope upload):
+#   ARMS="skillsd_base cov_opsd_fixed cov_opsd_adaptive"  STEPS=150  SKIP_EVAL=0
+#   bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
 #
 # Dry-run (prints exact Hydra commands & verifies configs without GPUs):
 #   DRY_RUN=1 bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
@@ -30,17 +23,27 @@ fi
 if [[ -x "$JDK_DIR/bin/java" ]]; then
   export JAVA_HOME="$JDK_DIR"
   export PATH="$JDK_DIR/bin:$PATH"
+  if [[ -d "$JDK_DIR/lib/server" ]]; then
+    export LD_LIBRARY_PATH="$JDK_DIR/lib/server:${LD_LIBRARY_PATH:-}"
+  fi
+  if [[ -f "$JDK_DIR/lib/server/libjvm.so" ]]; then
+    export JVM_PATH="$JDK_DIR/lib/server/libjvm.so"
+  fi
 fi
+# Cap per-worker JVM heap so 128-500 concurrent WebShop Ray workers cannot exhaust container RAM.
+export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xms64m -Xmx256m}"
 
-# --- Task, Model, and 4xA800 (80GB PCIe) Hardware Profile ---
+# --- Task, Model, and 4xA800 (80GB PCIe) OOM-Safe Hardware Profile ---
+# With free_cache_engine=False, GPU_MEM_UTIL=0.45 reserves ~36 GiB for vLLM (TP=2 -> ~62 GiB KV cache)
+# and leaves ~44 GiB per GPU for 3B FSDP weights/Adam (~15 GiB) + MICRO_BS=2 activations/logits (~7.5 GiB).
 export TASK="${TASK:-webshop}"
 export MODEL="${MODEL:-$WORKSPACE/data/models/Qwen2.5-3B-Instruct}"
 export ARMS="${ARMS:-skillsd_base cov_opsd_fixed cov_opsd_adaptive}"
 export GPUS="${GPUS:-4}"
 export TP="${TP:-2}"
-export MICRO_BS="${MICRO_BS:-4}"
+export MICRO_BS="${MICRO_BS:-2}"
 export LOGPROB_MICRO_BS="${LOGPROB_MICRO_BS:-4}"
-export GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.60}"
+export GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.45}"
 export MAX_MODEL_LEN="${MAX_MODEL_LEN:-4608}"
 export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-16}"
 export ROLLOUT_N="${ROLLOUT_N:-8}"
@@ -98,6 +101,48 @@ if [[ ! -d "$CODE_OPD_DIR/cord" || ! -d "$CODE_OPD_DIR/verl" ]]; then
   exit 1
 fi
 
+cleanup_ray() {
+  if command -v ray >/dev/null 2>&1; then
+    ray stop --force >/dev/null 2>&1 || true
+  fi
+  sleep 3
+}
+
+archive_and_upload() {
+  local tag="$1"
+  local bundle_path="$OUT_ROOT/$BUNDLE_NAME"
+  local tmp_bundle="${bundle_path}.tmp"
+  echo "[BUNDLE][$tag] Packing logs, metrics, configs, and evaluation files -> $bundle_path"
+  tar -czf "$tmp_bundle" \
+    --exclude="*/checkpoints/*" \
+    --exclude="*/hf_exports/*" \
+    --exclude="*/.runtime/*" \
+    --exclude="*.pt" \
+    --exclude="*.pth" \
+    --exclude="*.ckpt" \
+    --exclude="*.optim" \
+    --exclude="*.safetensors" \
+    --exclude="*.bin" \
+    --exclude="$BUNDLE_NAME" \
+    --exclude="${BUNDLE_NAME}.tmp" \
+    -C "$OUT_ROOT" .
+  mv -f "$tmp_bundle" "$bundle_path"
+  ls -lh "$bundle_path"
+
+  if [[ -n "${MODELSCOPE_API_TOKEN:-}" ]]; then
+    echo "[UPLOAD][$tag] Uploading bundle + HF checkpoints to ModelScope: $MODELSCOPE_REPO"
+    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
+      HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 \
+      python3 "$CODE_OPD_DIR/scripts/export_hf_and_upload.py" upload \
+      --repo-id "$MODELSCOPE_REPO" \
+      --bundle "$bundle_path" \
+      --hf-root "$OUT_ROOT/hf_exports" \
+      || echo "[WARN][$tag] ModelScope upload failed; local files are intact at $OUT_ROOT" >&2
+  else
+    echo "[UPLOAD][$tag] Skipped (MODELSCOPE_API_TOKEN not set)."
+  fi
+}
+
 # --- 4xA800 VRAM Guard (matches run_exp.sh) ---
 if [[ "$DRY_RUN" != "1" && "$SKIP_GPU_CHECK" != "1" ]]; then
   echo "=== Checking GPU VRAM availability (need ${GPUS} GPUs with >=68 GiB free) ==="
@@ -149,26 +194,37 @@ echo "  MODEL        : $MODEL"
 echo "  ARMS         : $ARMS"
 echo "  STEPS        : $STEPS (SAVE_FREQ=$SAVE_FREQ, TEST_FREQ=$TEST_FREQ)"
 echo "  HARDWARE     : GPUS=$GPUS TP=$TP MICRO_BS=$MICRO_BS LOGPROB_MBS=$LOGPROB_MICRO_BS MEM=$GPU_MEM_UTIL MAX_LEN=$MAX_MODEL_LEN (no CPU offload)"
+echo "  JVM_OPTS     : $JAVA_TOOL_OPTIONS"
 echo "  SKIP_EVAL    : $SKIP_EVAL"
 echo "  OUT_ROOT     : $OUT_ROOT"
-echo "  MS_REPO      : $MODELSCOPE_REPO (auto-upload when MODELSCOPE_API_TOKEN is set)"
+echo "  MS_REPO      : $MODELSCOPE_REPO (auto-upload after each arm when MODELSCOPE_API_TOKEN is set)"
 echo "  DRY_RUN      : $DRY_RUN"
 echo "================================================================"
 
 cd "$CODE_OPD_DIR"
+FAILED_ARMS=()
 
 for arm in $ARMS; do
   ARM_OUT="$OUT_ROOT/$arm"
   FINAL_CKPT="$ARM_OUT/checkpoints/global_step_${STEPS}"
-  if [[ "$DRY_RUN" != "1" ]]; then
-    mkdir -p "$ARM_OUT"
-  fi
+  FINAL_SHARD="$FINAL_CKPT/actor/model_world_size_${GPUS}_rank_0.pt"
 
   echo ""
   echo "==================== ARM: $arm (task=$TASK, steps=$STEPS) ===================="
-  if [[ "$DRY_RUN" != "1" && "$RESUME_SKIP_DONE" == "1" && -d "$FINAL_CKPT" ]]; then
+  TRAIN_OK=1
+  if [[ "$DRY_RUN" != "1" && "$RESUME_SKIP_DONE" == "1" && -f "$FINAL_SHARD" ]]; then
     echo "[SKIP TRAIN] Final checkpoint already exists: $FINAL_CKPT"
   else
+    if [[ "$DRY_RUN" != "1" ]]; then
+      if [[ -d "$ARM_OUT/checkpoints" ]] && [[ -n "$(ls -A "$ARM_OUT/checkpoints" 2>/dev/null)" ]]; then
+        PARTIAL_BACKUP="${ARM_OUT}.partial_$(date '+%Y%m%d_%H%M%S')"
+        echo "[RESUME] Archiving incomplete previous run $ARM_OUT -> $PARTIAL_BACKUP"
+        mv "$ARM_OUT" "$PARTIAL_BACKUP"
+      fi
+      mkdir -p "$ARM_OUT"
+      cleanup_ray
+    fi
+
     TRAIN_CMD=(
       python3 -m cord.launch train
       --task "$TASK"
@@ -210,88 +266,82 @@ for arm in $ARMS; do
     fi
 
     echo "[START TRAIN] $(date '+%F %T') -> $ARM_OUT/train_stdout.log"
-    "${TRAIN_CMD[@]}" 2>&1 | tee "$ARM_OUT/train_stdout.log"
-  fi
-
-  if [[ "$DRY_RUN" != "1" && "$SKIP_EVAL" != "1" ]]; then
-    echo "[START EVAL] $(date '+%F %T') -> $ARM_OUT/eval_stdout.log"
-    python3 -m cord.launch evaluate \
-      --task "$TASK" \
-      --method "$arm" \
-      --model "$MODEL" \
-      --gpus "$GPUS" \
-      --tensor-parallel "$TP" \
-      --micro-batch-size "$MICRO_BS" \
-      --logprob-micro-batch-size "$LOGPROB_MICRO_BS" \
-      --gpu-memory-utilization "$GPU_MEM_UTIL" \
-      --max-model-len "$MAX_MODEL_LEN" \
-      --seed "$SEED" \
-      --logger "$LOGGER" \
-      --project-name "$PROJECT_NAME" \
-      --experiment-name "a800-${TASK}-${arm}-eval-s${SEED}" \
-      --output-dir "$ARM_OUT" \
-      --checkpoint "$FINAL_CKPT" \
-      2>&1 | tee "$ARM_OUT/eval_stdout.log"
-  fi
-
-  if [[ "$DRY_RUN" != "1" && "$SKIP_VERIFY" != "1" ]]; then
-    VERIFY_ARGS=(
-      python3 scripts/verify_deliverables.py
-      --arm-dir "$ARM_OUT"
-      --method "$arm"
-      --steps "$STEPS"
-      --gpus "$GPUS"
-    )
-    if [[ "$SKIP_EVAL" == "1" ]]; then
-      VERIFY_ARGS+=(--skip-eval)
+    if ! "${TRAIN_CMD[@]}" 2>&1 | tee "$ARM_OUT/train_stdout.log"; then
+      echo "[ERROR] Training failed for arm=$arm (see $ARM_OUT/train_stdout.log)" >&2
+      FAILED_ARMS+=("${arm}:train")
+      TRAIN_OK=0
+      cleanup_ray
+      continue
     fi
-    "${VERIFY_ARGS[@]}" || echo "[WARN] verify_deliverables reported warnings for $arm"
+    cleanup_ray
   fi
 
-  if [[ "$DRY_RUN" != "1" && "$EXPORT_HF" == "1" ]]; then
+  if [[ "$DRY_RUN" != "1" && "$TRAIN_OK" == "1" && "$SKIP_EVAL" != "1" ]]; then
+    EXISTING_EVAL_SUMMARY="$(find "$ARM_OUT/runs" -maxdepth 3 -path "*/evaluate-*/evaluation/summary.json" 2>/dev/null | head -n 1 || true)"
+    if [[ "$RESUME_SKIP_DONE" == "1" && -n "$EXISTING_EVAL_SUMMARY" ]]; then
+      echo "[SKIP EVAL] Final evaluation summary already exists: $EXISTING_EVAL_SUMMARY"
+    else
+      cleanup_ray
+      echo "[START EVAL] $(date '+%F %T') -> $ARM_OUT/eval_stdout.log"
+      # Use train-batch-size=1, rollout-n=1 in evaluate mode to avoid spawning 128 unused train WebShop JVMs.
+      if ! python3 -m cord.launch evaluate \
+        --task "$TASK" \
+        --method "$arm" \
+        --model "$MODEL" \
+        --gpus "$GPUS" \
+        --tensor-parallel "$TP" \
+        --micro-batch-size "$MICRO_BS" \
+        --logprob-micro-batch-size "$LOGPROB_MICRO_BS" \
+        --gpu-memory-utilization "$GPU_MEM_UTIL" \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --train-batch-size 1 \
+        --rollout-n 1 \
+        --seed "$SEED" \
+        --logger "$LOGGER" \
+        --project-name "$PROJECT_NAME" \
+        --experiment-name "a800-${TASK}-${arm}-eval-s${SEED}" \
+        --output-dir "$ARM_OUT" \
+        --checkpoint "$FINAL_CKPT" \
+        2>&1 | tee "$ARM_OUT/eval_stdout.log"; then
+        echo "[ERROR] Evaluation failed for arm=$arm (see $ARM_OUT/eval_stdout.log); continuing to export/upload & next arm." >&2
+        FAILED_ARMS+=("${arm}:eval")
+      fi
+      cleanup_ray
+    fi
+  fi
+
+  if [[ "$DRY_RUN" != "1" && "$TRAIN_OK" == "1" && "$SKIP_VERIFY" != "1" ]]; then
+    python3 scripts/verify_deliverables.py "$ARM_OUT" \
+      --method "$arm" \
+      --steps "$STEPS" \
+      --gpus "$GPUS" \
+      || echo "[WARN] verify_deliverables reported warnings for $arm"
+  fi
+
+  if [[ "$DRY_RUN" != "1" && "$TRAIN_OK" == "1" && "$EXPORT_HF" == "1" ]]; then
+    mkdir -p "$OUT_ROOT/hf_exports"
     for s in $EXPORT_STEPS; do
       CKPT_S="$ARM_OUT/checkpoints/global_step_${s}"
       HF_OUT="$OUT_ROOT/hf_exports/webshop_cov_opsd_3b_${arm}_step${s}"
-      if [[ -d "$CKPT_S" && ! -f "$HF_OUT/config.json" ]]; then
+      if [[ -d "$CKPT_S/actor" && ! -f "$HF_OUT/config.json" ]]; then
         echo "[EXPORT HF] $CKPT_S -> $HF_OUT"
         python3 "$CODE_OPD_DIR/scripts/export_hf_and_upload.py" merge \
           --actor-dir "$CKPT_S/actor" \
-          --out-dir "$HF_OUT" || echo "[WARN] HF export failed for $CKPT_S"
+          --out-dir "$HF_OUT" || echo "[WARN] HF export failed for $CKPT_S" >&2
       fi
     done
   fi
+
+  if [[ "$DRY_RUN" != "1" && "$TRAIN_OK" == "1" ]]; then
+    archive_and_upload "$arm"
+  fi
 done
 
-if [[ "$DRY_RUN" != "1" ]]; then
-  BUNDLE_PATH="$OUT_ROOT/$BUNDLE_NAME"
-  echo ""
-  echo "[BUNDLE] Packing logs, metrics, configs, and evaluation files (excluding FSDP shards) -> $BUNDLE_PATH"
-  tar -czf "$BUNDLE_PATH" \
-    --exclude="*/checkpoints/*" \
-    --exclude="*/hf_exports/*" \
-    --exclude="*.pt" \
-    --exclude="*.pth" \
-    --exclude="*.ckpt" \
-    --exclude="*.optim" \
-    --exclude="*.safetensors" \
-    --exclude="*.bin" \
-    --exclude="$BUNDLE_NAME" \
-    -C "$OUT_ROOT" .
-
-  if [[ -n "${MODELSCOPE_API_TOKEN:-}" ]]; then
-    echo "[UPLOAD] Uploading bundle + HF checkpoints to ModelScope: $MODELSCOPE_REPO"
-    env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY \
-      python3 "$CODE_OPD_DIR/scripts/export_hf_and_upload.py" upload \
-      --repo-id "$MODELSCOPE_REPO" \
-      --bundle "$BUNDLE_PATH" \
-      --hf-root "$OUT_ROOT/hf_exports"
-  else
-    echo "[UPLOAD] Skipped (MODELSCOPE_API_TOKEN not set). To upload later:"
-    echo "  export MODELSCOPE_API_TOKEN=\"<your_token>\""
-    echo "  python3 $CODE_OPD_DIR/scripts/export_hf_and_upload.py upload --repo-id $MODELSCOPE_REPO --bundle $BUNDLE_PATH --hf-root $OUT_ROOT/hf_exports"
-  fi
-fi
-
 echo ""
+if (( ${#FAILED_ARMS[@]} > 0 )); then
+  echo "=== [FINISHED WITH ERRORS] Failed stages: ${FAILED_ARMS[*]} ($(date '+%F %T')) ===" >&2
+  echo "Completed outputs saved under: $OUT_ROOT" >&2
+  exit 1
+fi
 echo "=== [DONE] All requested arms finished ($(date '+%F %T')): $ARMS ==="
 echo "Outputs saved under: $OUT_ROOT"
