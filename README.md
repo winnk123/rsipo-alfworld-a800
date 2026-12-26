@@ -1,4 +1,37 @@
-# 4 × A800 后训练执行文档（ALFWorld 3B 主对照 · Docker 版）
+# 4 × A800 后训练执行文档（WebShop 3B Cov-OPSD + ALFWorld 3B · Docker 版）
+
+## 〇、WebShop 3B Cov-OPSD（Distill the Difference）一键运行（新增）
+
+本仓库现已集成完整且通过 `69/69` CUDA+`flash_attn` 单元测试与真机冒烟验证的 **`CoDe-OPD/`** 代码库（含 `skillsd_base`、`pure_opsd`、`pure_grpo`、`cov_opsd_fixed`、`cov_opsd_adaptive`、`cov_opsd_partial`、`decision_mask_only`），完全复用已有 `rsipo-thin:py310` 容器与 `/workspace/data/venv`，**不占系统盘（0 GB on `/`），不破坏原有 `RSIPO/` ALFWorld 环境**。
+
+### 第 1 步：在容器内一次性补装 WebShop 依赖、OpenJDK 11（装在 NAS）与 1000 商品索引
+```bash
+bash /workspace/scripts/04_setup_webshop_a800.sh
+```
+> 自动在 `/workspace/data/jdk11` 解压便携版 OpenJDK 11，向现有 NAS venv 仅增量安装 `pyserini / spacy / bs4`（不重装 `torch/vllm/flash-attn`），从 ModelScope 拉取 `Qwen/Qwen2.5-3B-Instruct` 到 `/workspace/data/models/Qwen2.5-3B-Instruct`，构建 WebShop Lucene 索引到 `/workspace/data/webshop`，并跑完 `tests/test_cov_opsd.py` 自检。
+
+### 第 2 步：启动 4 × A800（80GB PCIe）WebShop 3B 训练
+```bash
+# 先用 DRY_RUN=1 核对所有配置（无需 GPU）
+DRY_RUN=1 bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+
+# 方案 A（默认，约 2.5–3 小时）：60 步快速预实验，对比 Vanilla OPSD vs Cov-OPSD Fixed vs Cov-OPSD Adaptive
+bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+
+# 方案 B（加入最强简单消融 Decision-Mask-Only，约 3.5–4 小时）
+ARMS="skillsd_base decision_mask_only cov_opsd_fixed cov_opsd_adaptive" \
+  bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+
+# 方案 C（150 步完整 5 臂 + 500 题 × 4 passes 最终评测，约 12–16 小时）
+STEPS=150 SKIP_EVAL=0 \
+  ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
+  bash /workspace/scripts/run_webshop_cov_opsd_a800.sh
+```
+> 脚本内置 4 × A800 `>= 68 GiB` 显存防撞检查、关闭 CPU offload（`GPUS=4, TP=2, MICRO_BS=4, MAX_MODEL_LEN=4608`）、`PYTHONPATH=/workspace/CoDe-OPD` 隔离、断点续训（已跑完的臂自动跳过）及自动导出 HF 权重到 `/workspace/logs/webshop_cov_opsd_3b_s0/hf_exports/`。
+
+---
+
+## 原 ALFWorld 3B 主对照执行文档
 
 本仓库针对 **4 × A800 (80GB PCIe, CUDA 13.2)** 实测环境配置，包含独立瘦身 `Dockerfile`、已打好补丁的 `RSIPO/` 代码（diff 见 `patches/rsipo_changes.patch`）与一键启动脚本，负责 **ALFWorld 3B 完整 4 组主对照实验**。
 
