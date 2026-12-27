@@ -33,16 +33,18 @@ fi
 # Cap per-worker JVM heap so 128-500 concurrent WebShop Ray workers cannot exhaust container RAM.
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Xms64m -Xmx256m}"
 
-# --- Task, Model, and 4xA800 (80GB PCIe) OOM-Safe Hardware Profile ---
-# With free_cache_engine=False, GPU_MEM_UTIL=0.45 reserves ~36 GiB for vLLM (TP=2 -> ~62 GiB KV cache)
-# and leaves ~44 GiB per GPU for 3B FSDP weights/Adam (~15 GiB) + MICRO_BS=2 activations/logits (~7.5 GiB).
+# --- Task, Model, and 4xA800 (80GB PCIe) OOM-Safe Fast Hardware Profile ---
+# For Qwen2.5-3B on PCIe A800 (no NVLink), TP=1 runs 4 independent vLLM replicas with zero
+# cross-GPU PCIe all-reduce during rollout (matching official RSIPO/verl-agent 3B config).
+# GPU_MEM_UTIL=0.45 caps vLLM at ~36 GiB/GPU (~27 GiB KV cache x 4 = ~108 GiB total KV cache)
+# and leaves ~44 GiB/GPU for 3B FSDP weights/Adam (~15 GiB) + MICRO_BS=2 activations.
 export TASK="${TASK:-webshop}"
 export MODEL="${MODEL:-$WORKSPACE/data/models/Qwen2.5-3B-Instruct}"
 export ARMS="${ARMS:-skillsd_base cov_opsd_fixed cov_opsd_adaptive}"
 export GPUS="${GPUS:-4}"
-export TP="${TP:-2}"
+export TP="${TP:-1}"
 export MICRO_BS="${MICRO_BS:-2}"
-export LOGPROB_MICRO_BS="${LOGPROB_MICRO_BS:-4}"
+export LOGPROB_MICRO_BS="${LOGPROB_MICRO_BS:-8}"
 export GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.45}"
 export MAX_MODEL_LEN="${MAX_MODEL_LEN:-4608}"
 export TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-16}"
@@ -95,6 +97,9 @@ export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+# Skip heavy full-vocab float64 CoDe branch diagnostics on projection_mode='none' (skillsd_base)
+# so inplace_backward stays enabled (~10-15 GiB lower peak VRAM and faster backward).
+export CODE_OPD_DISABLE_BRANCH_DIAG="${CODE_OPD_DISABLE_BRANCH_DIAG:-1}"
 
 if [[ ! -d "$CODE_OPD_DIR/cord" || ! -d "$CODE_OPD_DIR/verl" ]]; then
   echo "ERROR: $CODE_OPD_DIR missing. Pull latest rsipo-alfworld-a800." >&2
